@@ -42,3 +42,6 @@ next-env.d.ts
 
 # 시크릿이 없는 템플릿은 올린다
 !.env.example
+
+# 로컬 DB 와 업로드한 이미지
+/data

@@ -1,5 +1,5 @@
 import "server-only";
-import { supabase } from "./supabase";
+import { all } from "./db";
 import { storyBlocks } from "./story";
 
 export type StoryLocation = { messageId: string; index: number; text: string };
@@ -11,16 +11,16 @@ export type StoryLocation = { messageId: string; index: number; text: string };
  */
 export async function latestStoryLocation(userId: string): Promise<StoryLocation | null> {
   // 내 대화에 담긴, <story> 를 품은 답변만 최신순으로 몇 개 훑는다.
-  const { data } = await supabase
-    .from("messages")
-    .select("id, content, conversations!inner(user_id)")
-    .eq("role", "assistant")
-    .eq("conversations.user_id", userId)
-    .ilike("content", "%<story>%")
-    .order("created_at", { ascending: false })
-    .limit(20);
+  const data = all<{ id: string; content: string }>(
+    `select m.id, m.content
+       from messages m join conversations c on c.id = m.conversation_id
+      where m.role = 'assistant' and c.user_id = ? and m.content like '%<story>%'
+      order by m.created_at desc, m.rowid desc
+      limit 20`,
+    userId,
+  );
 
-  for (const message of data ?? []) {
+  for (const message of data) {
     // 한 답변에 이야기가 여럿이면 마지막(가장 다듬어진) 것을 쓴다.
     const blocks = storyBlocks(message.content).filter((b) => b.text.trim());
     const last = blocks.at(-1);

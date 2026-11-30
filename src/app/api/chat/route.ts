@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { toFile } from "openai";
 import type { ResponseInputItem } from "openai/resources/responses/responses";
-import { supabase, signImage, IMAGE_BUCKET } from "@/lib/supabase";
+import { all, newId, now, one, placeholders, run as execute } from "@/lib/db";
+import { imageDataUrl, readImage, saveImage, signImage } from "@/lib/storage";
 import { getSession } from "@/lib/session";
 import { openai, CHAT_MODEL, IMAGE_MODEL, DRAW_TOOL, SYSTEM_PROMPT } from "@/lib/openai";
 import { sniffImage, isDrawable } from "@/lib/image";
@@ -39,10 +40,9 @@ async function loadPhotos(attachments: { storage_path: string }[]) {
   const photos: Photo[] = [];
 
   for (const attachment of attachments) {
-    const { data } = await supabase.storage.from(IMAGE_BUCKET).download(attachment.storage_path);
-    if (!data) continue;
+    const bytes = await readImage(attachment.storage_path);
+    if (!bytes) continue;
 
-    const bytes = Buffer.from(await data.arrayBuffer());
     const kind = sniffImage(bytes);
 
     if (!kind || !isDrawable(kind.mime)) {
@@ -75,11 +75,7 @@ async function drawScene(scene: Scene, style: string, photos: Photo[], userId: s
   if (!b64) throw new Error("그림 모델이 이미지를 돌려주지 않았습니다.");
 
   const path = `${userId}/gen-${crypto.randomUUID()}.png`;
-  const { error } = await supabase.storage
-    .from(IMAGE_BUCKET)
-    .upload(path, Buffer.from(b64, "base64"), { contentType: "image/png" });
-
-  if (error) throw new Error(`그림 저장 실패: ${error.message}`);
+  await saveImage(path, Buffer.from(b64, "base64"));
   return path;
 }
 
@@ -101,73 +97,83 @@ export async function POST(req: Request) {
   let storyMessage: { id: string; content: string } | null = null;
 
   if (conversationId) {
-    const { data: owned } = await supabase
-      .from("conversations")
-      .select("id")
-      .eq("id", conversationId)
-      .eq("user_id", session.userId)
-      .maybeSingle();
+    const owned = one(
+      "select id from conversations where id = ? and user_id = ?",
+      conversationId,
+      session.userId,
+    );
     if (!owned) {
       return NextResponse.json({ error: "대화를 찾을 수 없습니다." }, { status: 404 });
     }
   } else {
-    const { data, error } = await supabase
-      .from("conversations")
-      .insert({ user_id: session.userId, title: titleFrom(text) })
-      .select("id")
-      .single();
-    if (error || !data) {
-      return NextResponse.json({ error: error?.message ?? "대화 생성 실패" }, { status: 500 });
-    }
-    conversationId = data.id;
+    conversationId = newId();
+    const createdAt = now();
+    execute(
+      "insert into conversations (id, user_id, title, created_at, updated_at) values (?, ?, ?, ?, ?)",
+      conversationId,
+      session.userId,
+      titleFrom(text),
+      createdAt,
+      createdAt,
+    );
 
     const story = await latestStoryFor(session.userId);
     if (story) {
-      // 사용자 메시지보다 먼저 넣어야(더 이른 created_at) 맨 앞에 온다.
+      // 사용자 메시지보다 먼저 넣어야(더 이른 created_at·rowid) 맨 앞에 온다.
       const content = `${STORY_OPEN}${story}${STORY_CLOSE}`;
-      const { data: seed } = await supabase
-        .from("messages")
-        .insert({ conversation_id: conversationId, role: "assistant", content })
-        .select("id")
-        .single();
-      if (seed) storyMessage = { id: seed.id, content };
+      storyMessage = { id: newId(), content };
+      execute(
+        "insert into messages (id, conversation_id, role, content, created_at) values (?, ?, 'assistant', ?, ?)",
+        storyMessage.id,
+        conversationId,
+        content,
+        now(),
+      );
     }
   }
 
-  const { data: userMessage, error: userMessageError } = await supabase
-    .from("messages")
-    .insert({ conversation_id: conversationId, role: "user", content: text })
-    .select("id")
-    .single();
-
-  if (userMessageError || !userMessage) {
-    return NextResponse.json(
-      { error: userMessageError?.message ?? "메시지 저장 실패" },
-      { status: 500 },
-    );
-  }
+  const userMessage = { id: newId() };
+  execute(
+    "insert into messages (id, conversation_id, role, content, created_at) values (?, ?, 'user', ?, ?)",
+    userMessage.id,
+    conversationId,
+    text,
+    now(),
+  );
 
   // 방금 올린(아직 메시지에 안 붙은) 첨부만 이 메시지에 연결한다.
   if (attachmentIds.length > 0) {
-    await supabase
-      .from("attachments")
-      .update({ message_id: userMessage.id, conversation_id: conversationId })
-      .in("id", attachmentIds)
-      .eq("user_id", session.userId)
-      .is("message_id", null);
+    const ids = attachmentIds.filter((id): id is string => typeof id === "string");
+    execute(
+      `update attachments set message_id = ?, conversation_id = ?
+        where id in (${placeholders(ids)}) and user_id = ? and message_id is null`,
+      userMessage.id,
+      conversationId,
+      ...ids,
+      session.userId,
+    );
   }
 
-  const { data: history } = await supabase
-    .from("messages")
-    .select("id, role, content, created_at, attachments(storage_path, mime_type)")
-    .eq("conversation_id", conversationId)
-    .order("created_at", { ascending: true });
+  const messages = all<{ id: string; role: string; content: string }>(
+    "select id, role, content from messages where conversation_id = ? order by created_at, rowid",
+    conversationId,
+  );
+  const messageIds = messages.map((m) => m.id);
+  const attachmentRows = all<{ message_id: string; storage_path: string; mime_type: string }>(
+    `select message_id, storage_path, mime_type from attachments
+      where message_id in (${placeholders(messageIds)}) order by created_at, rowid`,
+    ...messageIds,
+  );
+  const history = messages.map((m) => ({
+    ...m,
+    attachments: attachmentRows.filter((a) => a.message_id === m.id),
+  }));
 
-  // 버킷이 private 이라 OpenAI 가 URL 을 직접 못 읽는다. 짧게 유효한 서명 URL 을 넘긴다.
+  // OpenAI 는 이 컴퓨터에 있는 이미지 URL 을 읽을 수 없다. 내용을 data URL 로 담아 넘긴다.
   const asImages = async (attachments: { storage_path: string }[]) => {
     const parts: ResponseInputItem.Message["content"] = [];
     for (const attachment of attachments) {
-      const url = await signImage(attachment.storage_path, 60 * 10);
+      const url = await imageDataUrl(attachment.storage_path);
       if (url) parts.push({ type: "input_image", image_url: url, detail: "auto" });
     }
     return parts;
@@ -177,8 +183,8 @@ export async function POST(req: Request) {
   // 사용자가 올린 사진. 그림을 그릴 때 얼굴 참조로 쓴다.
   const uploaded: { storage_path: string; mime_type: string }[] = [];
 
-  for (const message of history ?? []) {
-    const attachments = message.attachments ?? [];
+  for (const message of history) {
+    const attachments = message.attachments;
 
     if (message.role === "assistant") {
       input.push({ role: "assistant", content: message.content });
@@ -307,7 +313,7 @@ export async function POST(req: Request) {
                 try {
                   const path = await drawScene(scene, call.style, photos, session.userId);
                   drawn.push({ path, caption: scene.title });
-                  send("image", { url: await signImage(path), caption: scene.title });
+                  send("image", { url: signImage(path), caption: scene.title });
                 } catch (err) {
                   console.error(`그림 실패: ${scene.title}`, err);
                   failed.push(scene.title);
@@ -343,32 +349,38 @@ export async function POST(req: Request) {
       clearInterval(heartbeat);
 
       // 스트림이 끊겨 클라이언트가 못 받았더라도 답변은 DB 에 남는다.
-      const { data: saved } = await supabase
-        .from("messages")
-        .insert({ conversation_id: conversationId, role: "assistant", content: answer })
-        .select("id")
-        .single();
-
-      // 그린 그림도 그 답변에 매달아 둬야 다음에 대화를 열었을 때 같이 뜬다.
-      if (saved && drawn.length > 0) {
-        await supabase.from("attachments").insert(
-          drawn.map((d) => ({
-            message_id: saved.id,
-            conversation_id: conversationId,
-            user_id: session.userId,
-            storage_path: d.path,
-            mime_type: "image/png",
-            caption: d.caption,
-          })),
+      const saved = { id: newId() };
+      try {
+        execute(
+          "insert into messages (id, conversation_id, role, content, created_at) values (?, ?, 'assistant', ?, ?)",
+          saved.id,
+          conversationId,
+          answer,
+          now(),
         );
+
+        // 그린 그림도 그 답변에 매달아 둬야 다음에 대화를 열었을 때 같이 뜬다.
+        for (const d of drawn) {
+          execute(
+            `insert into attachments
+               (id, message_id, conversation_id, user_id, storage_path, mime_type, caption, created_at)
+             values (?, ?, ?, ?, ?, 'image/png', ?, ?)`,
+            newId(),
+            saved.id,
+            conversationId,
+            session.userId,
+            d.path,
+            d.caption,
+            now(),
+          );
+        }
+
+        execute("update conversations set updated_at = ? where id = ?", now(), conversationId);
+      } catch (err) {
+        console.error("답변 저장 실패", err);
       }
 
-      await supabase
-        .from("conversations")
-        .update({ updated_at: new Date().toISOString() })
-        .eq("id", conversationId);
-
-      send("done", { messageId: saved?.id ?? null });
+      send("done", { messageId: saved.id });
       if (open) controller.close();
     },
 

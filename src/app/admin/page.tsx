@@ -1,5 +1,6 @@
 import Link from "next/link";
-import { supabase, signImage } from "@/lib/supabase";
+import { all } from "@/lib/db";
+import { signImage } from "@/lib/storage";
 import { storyBlocks } from "@/lib/story";
 import AdminStoryEditor from "@/components/AdminStoryEditor";
 
@@ -20,17 +21,39 @@ type Row = {
 type Image = { id: string; url: string; caption: string | null };
 type Story = { messageId: string; index: number; text: string; at: string; sortKey: string };
 
-async function sign(
-  list: { id: string; storage_path: string; caption: string | null }[],
-): Promise<Image[]> {
-  const signed = await Promise.all(
-    list.map(async (a) => ({
-      id: a.id,
-      url: await signImage(a.storage_path),
-      caption: a.caption,
-    })),
+function sign(list: { id: string; storage_path: string; caption: string | null }[]): Image[] {
+  return list.map((a) => ({ id: a.id, url: signImage(a.storage_path), caption: a.caption }));
+}
+
+/** 대화마다 사용자 이름, 메시지, 메시지에 매달린 첨부를 한 덩어리로 모은다. */
+function loadConversations(): Row[] {
+  const conversations = all<{ id: string; title: string; updated_at: string; username: string | null }>(
+    `select c.id, c.title, c.updated_at, u.username
+       from conversations c left join users u on u.id = c.user_id`,
   );
-  return signed.filter((a): a is Image => Boolean(a.url));
+  const messages = all<Row["messages"][number] & { conversation_id: string }>(
+    "select id, conversation_id, role, content, created_at from messages order by created_at, rowid",
+  );
+  const attachments = all<{ id: string; message_id: string; storage_path: string; caption: string | null }>(
+    "select id, message_id, storage_path, caption from attachments where message_id is not null order by created_at, rowid",
+  );
+
+  const byMessage = Map.groupBy(attachments, (a) => a.message_id);
+  const byConversation = Map.groupBy(messages, (m) => m.conversation_id);
+
+  return conversations.map((c) => ({
+    id: c.id,
+    title: c.title,
+    updated_at: c.updated_at,
+    users: c.username ? { username: c.username } : null,
+    messages: (byConversation.get(c.id) ?? []).map((m) => ({
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      created_at: m.created_at,
+      attachments: byMessage.get(m.id) ?? [],
+    })),
+  }));
 }
 
 const when = (iso: string) =>
@@ -47,15 +70,8 @@ export default async function AdminPage({
 }: {
   searchParams: Promise<{ user?: string }>;
 }) {
-  const { data } = await supabase
-    .from("conversations")
-    .select(
-      "id, title, updated_at, users(username), messages(id, role, content, created_at, attachments(id, storage_path, caption))",
-    )
-    .overrideTypes<Row[]>();
-
   const sessions = await Promise.all(
-    (data ?? []).map(async (conversation) => {
+    loadConversations().map(async (conversation) => {
       const messages = conversation.messages ?? [];
       const answers = messages.filter((m) => m.role === "assistant");
 
@@ -81,8 +97,8 @@ export default async function AdminPage({
         updatedAt: conversation.updated_at,
         stories,
         // AI 가 그린 그림은 답변에, 사용자가 올린 사진은 사용자 메시지에 매달려 있다.
-        drawn: await sign(answers.flatMap((m) => m.attachments ?? [])),
-        uploaded: await sign(
+        drawn: sign(answers.flatMap((m) => m.attachments ?? [])),
+        uploaded: sign(
           messages.filter((m) => m.role === "user").flatMap((m) => m.attachments ?? []),
         ),
       };

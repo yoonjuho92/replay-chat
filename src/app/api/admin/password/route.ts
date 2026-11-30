@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
-import { supabase } from "@/lib/supabase";
+import { one, run } from "@/lib/db";
 import { guardAdmin } from "@/lib/admin";
 
 const MIN_LENGTH = 4;
@@ -30,22 +30,16 @@ export async function POST(req: Request) {
     );
   }
 
-  const { data: user } = await supabase
-    .from("users")
-    .select("id, username")
-    .eq("id", userId)
-    .maybeSingle();
+  const user = one<{ id: string; username: string }>(
+    "select id, username from users where id = ?",
+    userId,
+  );
 
   if (!user) {
     return NextResponse.json({ error: "그런 사용자가 없습니다." }, { status: 404 });
   }
 
-  const { error } = await supabase
-    .from("users")
-    .update({ password_hash: await bcrypt.hash(newPassword, 10) })
-    .eq("id", user.id);
-
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  run("update users set password_hash = ? where id = ?", await bcrypt.hash(newPassword, 10), user.id);
 
   return NextResponse.json({ ok: true, username: user.username });
 }
