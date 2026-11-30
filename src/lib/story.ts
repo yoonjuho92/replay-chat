@@ -1,6 +1,6 @@
 /**
  * 이야기 본문을 감싸는 태그. 이 파일은 클라이언트 번들에도 들어가므로
- * 서버 전용 모듈(openai, supabase)을 여기서 import 하면 안 된다.
+ * 서버 전용 모듈(openai, db, storage)을 여기서 import 하면 안 된다.
  */
 export const STORY_OPEN = "<story>";
 export const STORY_CLOSE = "</story>";

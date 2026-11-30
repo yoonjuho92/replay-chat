@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { supabase } from "@/lib/supabase";
+import { one, run } from "@/lib/db";
 import { guardAdmin } from "@/lib/admin";
 import { replaceStory, storyBlocks } from "@/lib/story";
 
@@ -26,11 +26,10 @@ export async function PATCH(req: Request) {
     return NextResponse.json({ error: "이야기 내용이 비어 있습니다." }, { status: 400 });
   }
 
-  const { data: message } = await supabase
-    .from("messages")
-    .select("id, content")
-    .eq("id", messageId)
-    .maybeSingle();
+  const message = one<{ id: string; content: string }>(
+    "select id, content from messages where id = ?",
+    messageId,
+  );
 
   if (!message) return NextResponse.json({ error: "그런 이야기가 없습니다." }, { status: 404 });
 
@@ -38,12 +37,11 @@ export async function PATCH(req: Request) {
     return NextResponse.json({ error: "이야기를 찾지 못했습니다." }, { status: 400 });
   }
 
-  const { error } = await supabase
-    .from("messages")
-    .update({ content: replaceStory(message.content, index, text.trim()) })
-    .eq("id", messageId);
-
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  run(
+    "update messages set content = ? where id = ?",
+    replaceStory(message.content, index, text.trim()),
+    messageId,
+  );
 
   return NextResponse.json({ ok: true, text: text.trim() });
 }
